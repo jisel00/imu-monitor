@@ -37,6 +37,14 @@ struct ImuMonitorConfig {
     uint32_t max_stale_run   = 8;     // ilang sunud-sunod na duplicate bago mag-rebase
     uint32_t stuck_min_samples = 200; // 0.5 s sa 400 Hz: parehong value sa isang axis
     uint32_t sat_min_samples   = 5;   // sunud-sunod na sample sa dulo ng range
+
+    // Health: leaky-bucket score + hysteresis
+    uint32_t failed_enter_score = 100;  // score >= ito  => FAILED
+    uint32_t failed_exit_score  = 40;   // kailangang bumaba rito para makaalis sa FAILED
+    uint32_t decay_samples      = 10;   // -1 ang score kada ganitong dami ng mabuting sample
+    uint32_t fail_exit_samples  = 800;  // 2 s na tahimik bago FAILED -> DEGRADED (400 Hz)
+    uint32_t ok_exit_samples    = 1200; // 3 s na tahimik bago DEGRADED -> OK
+    uint32_t starve_bytes       = 1040; // itinapon na bytes na walang mabuting packet => FAILED
 };
 
 class ImuMonitor {
@@ -55,6 +63,8 @@ private:
     void flushNoise(uint32_t t_us, uint16_t seq);
     void trackRuns(const ImuSample& s);
     void closeRun(size_t axis);
+    void addScore(EventType type, int32_t value);
+    void evalHealth(bool goodSample);
     void emit(EventType type, uint32_t t_us, uint16_t seq, Axis axis,
               int32_t value, int32_t aux, uint32_t duration_ms = 0);
     void pushSample(const ImuSample& s);
@@ -97,4 +107,12 @@ private:
     uint32_t  runCount_[6];
     uint32_t  runT_[6];
     uint16_t  runSeq_[6];
+
+    // health
+    uint32_t  score_;          // leaky bucket ng mga kamakailang fault
+    uint32_t  decayCtr_;
+    uint32_t  calmCount_;      // sunud-sunod na mabuting sample na mas maayos kaysa kasalukuyang state
+    uint32_t  lostBytes_;      // itinapon na bytes mula sa huling mabuting packet
+    bool      stuckActive_;    // may axis na kasalukuyang stuck
+    bool      satActive_;      // may axis na kasalukuyang nasa dulo ng range
 };

@@ -44,6 +44,7 @@ constexpr size_t  kPacketLen  = 26;
 constexpr uint8_t kPayloadLen = 21;
 constexpr int32_t kMinDt      = 100;       // 10 kHz
 constexpr int32_t kMaxDt      = 1000000;   // 1 Hz
+constexpr uint32_t kScoreCap  = 200;       // hangganan ng score (bounded recovery time)
 
 }  // namespace
 
@@ -57,7 +58,9 @@ ImuMonitor::ImuMonitor(const ImuMonitorConfig& cfg)
       curDt_((int32_t)cfg.nominal_dt_us),
       pendingActive_(false), pendingDt_(0), pendingAvg_(0),
       pendingPrevSeq_(0), pendingPrevT_(0), pendingSeq_(0), pendingT_(0),
-      runVal_{}, runCount_{}, runT_{}, runSeq_{} {
+      runVal_{}, runCount_{}, runT_{}, runSeq_{},
+      score_(0), decayCtr_(0), calmCount_(0), lostBytes_(0),
+      stuckActive_(false), satActive_(false) {
     if (curDt_ < kMinDt || curDt_ > kMaxDt) {
         curDt_ = 2500;   // huwag magtiwala sa maling config
     }
@@ -85,6 +88,10 @@ void ImuMonitor::processRx() {
             if (junk_ < 0x7FFFFFFFu) {
                 junk_++;
             }
+            if (lostBytes_ < 0x7FFFFFFFu) {
+                lostBytes_++;
+            }
+            evalHealth(false);
             continue;
         }
 
@@ -118,6 +125,10 @@ void ImuMonitor::processRx() {
                 }
             }
             dropFront(skip);
+            if (lostBytes_ < 0x7FFFFFFFu) {
+                lostBytes_ += (uint32_t)skip;
+            }
+            evalHealth(false);
         }
     }
 }
@@ -142,6 +153,7 @@ void ImuMonitor::handleSample(const ImuSample& s) {
             if (staleRun_ < cfg_.max_stale_run) {
                 staleRun_++;
                 emit(EventType::DUPLICATE, s.t_us, s.seq, Axis::NONE, 0, 0);
+                evalHealth(false);
                 return;                 // hindi ito ilalabas bilang sample
             }
             rebase = true;              // masyadong marami: malamang nag-reset ang sensor
@@ -165,6 +177,8 @@ void ImuMonitor::handleSample(const ImuSample& s) {
     lastT_    = s.t_us;
     trackRuns(s);
     pushSample(s);
+    lostBytes_ = 0;
+    evalHealth(true);
 }
 
 // Sinusubaybayan ang bawat axis: ilang sunud-sunod na sample ang may PAREHONG value.
@@ -182,6 +196,20 @@ void ImuMonitor::trackRuns(const ImuSample& s) {
             runCount_[i] = 1;
             runT_[i]     = s.t_us;
             runSeq_[i]   = s.seq;
+        }
+    }
+
+    // May takbo bang kasalukuyang tumatagal na lampas sa threshold? (live flags para sa health)
+    stuckActive_ = false;
+    satActive_   = false;
+    for (size_t i = 0; i < 6; i++) {
+        bool atRail = (runVal_[i] == 32767 || runVal_[i] == -32768);
+        if (atRail) {
+            if (runCount_[i] >= cfg_.sat_min_samples) {
+                satActive_ = true;
+            }
+        } else if (runCount_[i] >= cfg_.stuck_min_samples) {
+            stuckActive_ = true;
         }
     }
 }
@@ -252,6 +280,65 @@ void ImuMonitor::emit(EventType type, uint32_t t_us, uint16_t seq, Axis axis,
     e.value = value;
     e.aux   = aux;
     pushEvent(e);
+    addScore(type, value);
+}
+
+// Bawat event ay may timbang. Ang score ay unti-unting bumababa habang may mabubuting sample.
+void ImuMonitor::addScore(EventType type, int32_t value) {
+    uint32_t w = 0;
+    switch (type) {
+        case EventType::CRC_ERROR:   w = 10; break;
+        case EventType::NOISE_BURST: w = 10; break;
+        case EventType::SEQ_GAP: {
+            uint32_t m = (value > 20) ? 20u : ((value > 0) ? (uint32_t)value : 0u);
+            w = 5 + m;               // mas maraming nawala = mas mabigat
+            break;
+        }
+        case EventType::DUPLICATE:   w = 3;  break;
+        case EventType::TIME_JUMP:   w = 30; break;
+        case EventType::RATE_CHANGE: w = 20; break;
+        case EventType::STUCK_AXIS:  w = 10; break;
+        case EventType::SATURATION:  w = 10; break;
+    }
+    score_ += w;
+    if (score_ > kScoreCap) {
+        score_ = kScoreCap;
+    }
+}
+
+// Paglala = AGAD. Paggaling = kailangan munang tahimik nang matagal, at isang hakbang lang bawat beses.
+void ImuMonitor::evalHealth(bool goodSample) {
+    if (goodSample) {
+        if (score_ > 0) {
+            decayCtr_++;
+            if (decayCtr_ >= cfg_.decay_samples) {
+                decayCtr_ = 0;
+                score_--;
+            }
+        }
+    }
+
+    bool starved = (lostBytes_ > cfg_.starve_bytes);
+    uint32_t failedThr = (health_ == Health::FAILED) ? cfg_.failed_exit_score
+                                                     : cfg_.failed_enter_score;
+    bool failedCond   = stuckActive_ || starved || (score_ >= failedThr);
+    bool degradedCond = satActive_ || (score_ > 0);
+
+    Health raw = failedCond ? Health::FAILED
+                            : (degradedCond ? Health::DEGRADED : Health::OK);
+
+    if ((uint8_t)raw >= (uint8_t)health_) {
+        health_    = raw;          // pareho o mas malala: agad
+        calmCount_ = 0;
+    } else if (goodSample) {       // mas maayos: kailangang tumagal
+        calmCount_++;
+        uint32_t need = (health_ == Health::FAILED) ? cfg_.fail_exit_samples
+                                                    : cfg_.ok_exit_samples;
+        if (calmCount_ >= need) {
+            health_    = (Health)((uint8_t)health_ - 1);   // isang hakbang lang
+            calmCount_ = 0;
+        }
+    }
 }
 
 void ImuMonitor::dropFront(size_t n) {

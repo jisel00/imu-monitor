@@ -57,6 +57,15 @@ static void writeEvent(FILE* out, const ImuEvent& e) {
             typeName(e.type), axisName(e.axis), detail);
 }
 
+static const char* healthName(Health h) {
+    switch (h) {
+        case Health::OK:       return "OK";
+        case Health::DEGRADED: return "DEGRADED";
+        case Health::FAILED:   return "FAILED";
+    }
+    return "?";
+}
+
 int main(int argc, char** argv) {
     if (argc < 2) {
         printf("usage: %s flight.bin [--events out.csv]\n", argv[0]);
@@ -69,20 +78,28 @@ int main(int argc, char** argv) {
     }
 
     FILE* csv = nullptr;
-    if (argc >= 4 && strcmp(argv[2], "--events") == 0) {
-        csv = fopen(argv[3], "w");
-        if (csv == nullptr) {
-            printf("Cannot write %s\n", argv[3]);
-            fclose(in);
-            return 1;
+    bool healthLog = false;
+    for (int a = 2; a < argc; a++) {
+        if (strcmp(argv[a], "--events") == 0 && a + 1 < argc) {
+            csv = fopen(argv[a + 1], "w");
+            if (csv == nullptr) {
+                printf("Cannot write %s\n", argv[a + 1]);
+                fclose(in);
+                return 1;
+            }
+            fprintf(csv, "t_us,seq,type,axis,detail\n");
+            a++;
+        } else if (strcmp(argv[a], "--health-log") == 0) {
+            healthLog = true;
         }
-        fprintf(csv, "t_us,seq,type,axis,detail\n");
     }
 
     ImuMonitorConfig cfg;
     ImuMonitor mon(cfg);
 
-    unsigned samples = 0, events = 0;
+    unsigned samples = 0, events = 0, transitions = 0;
+    Health lastH = mon.health();
+    uint32_t lastT = 0;
     uint8_t chunk[64];
     size_t n;
     while ((n = fread(chunk, 1, sizeof chunk, in)) > 0) {
@@ -91,6 +108,16 @@ int main(int argc, char** argv) {
         ImuSample s;
         while (mon.popSample(s)) {
             samples++;
+            lastT = s.t_us;
+        }
+
+        if (mon.health() != lastH) {
+            transitions++;
+            if (healthLog) {
+                printf("health %s -> %s at t_us=%u\n",
+                       healthName(lastH), healthName(mon.health()), (unsigned)lastT);
+            }
+            lastH = mon.health();
         }
 
         ImuEvent ev[16];
@@ -110,5 +137,6 @@ int main(int argc, char** argv) {
         fclose(csv);
     }
     printf("samples=%u events=%u\n", samples, events);
+    printf("health_transitions=%u final=%s\n", transitions, healthName(mon.health()));
     return 0;
 }
