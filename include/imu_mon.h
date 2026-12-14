@@ -24,13 +24,17 @@ struct ImuEvent {
     uint16_t  seq;
     EventType type;
     Axis      axis;
-    int32_t   value;        // depende sa type: missing, dt_us, bytes, ...
-    uint32_t  duration_ms;  // para sa STUCK_AXIS, SATURATION
+    int32_t   value;        // SEQ_GAP: missing, NOISE_BURST: bytes,
+                            // TIME_JUMP: dt_us, RATE_CHANGE: old Hz
+    int32_t   aux;          // RATE_CHANGE: new Hz
+    uint32_t  duration_ms;  // STUCK_AXIS, SATURATION (susunod)
 };
 
 struct ImuMonitorConfig {
-    uint32_t nominal_dt_us = 2500;   // 400 Hz
-    // dadagdagan natin ng thresholds sa susunod
+    uint32_t nominal_dt_us   = 2500;  // 400 Hz
+    uint32_t dt_tol_pct      = 25;    // +/- % para ituring na "normal" ang dt
+    uint32_t noise_min_bytes = 1;     // pinakamaliit na junk na ituturing na burst
+    uint32_t max_stale_run   = 8;     // ilang sunud-sunod na duplicate bago mag-rebase
 };
 
 class ImuMonitor {
@@ -44,6 +48,11 @@ public:
 private:
     void processRx();
     void dropFront(size_t n);
+    void handleSample(const ImuSample& s);
+    void checkTiming(const ImuSample& s, uint16_t diff);
+    void flushNoise();
+    void emit(EventType type, uint32_t t_us, uint16_t seq, Axis axis,
+              int32_t value, int32_t aux);
     void pushSample(const ImuSample& s);
     void pushEvent(const ImuEvent& e);
 
@@ -59,4 +68,23 @@ private:
     ImuEvent  events_[kEventCap];
     size_t    eHead_, eCount_;
     Health    health_;
+
+    // paghahanap ng sunud-sunod na samples
+    bool      haveLast_;
+    uint16_t  lastSeq_;
+    uint32_t  lastT_;
+    uint32_t  staleRun_;
+
+    // ingay (bytes na itinapon habang naghahanap ng sync)
+    uint32_t  junk_;
+
+    // timing: kasalukuyang dt at "suspect" na interval na hinihintay ang kumpirmasyon
+    int32_t   curDt_;
+    bool      pendingActive_;
+    int32_t   pendingDt_;     // aktwal na dt (para sa TIME_JUMP detail)
+    int32_t   pendingAvg_;    // dt bawat sample (para sa paghahambing)
+    uint16_t  pendingPrevSeq_;
+    uint32_t  pendingPrevT_;
+    uint16_t  pendingSeq_;
+    uint32_t  pendingT_;
 };
