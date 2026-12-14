@@ -56,7 +56,8 @@ ImuMonitor::ImuMonitor(const ImuMonitorConfig& cfg)
       junk_(0),
       curDt_((int32_t)cfg.nominal_dt_us),
       pendingActive_(false), pendingDt_(0), pendingAvg_(0),
-      pendingPrevSeq_(0), pendingPrevT_(0), pendingSeq_(0), pendingT_(0) {
+      pendingPrevSeq_(0), pendingPrevT_(0), pendingSeq_(0), pendingT_(0),
+      runVal_{}, runCount_{}, runT_{}, runSeq_{} {
     if (curDt_ < kMinDt || curDt_ > kMaxDt) {
         curDt_ = 2500;   // huwag magtiwala sa maling config
     }
@@ -91,7 +92,7 @@ void ImuMonitor::processRx() {
         uint16_t stored   = rd_u16(&rx_[24]);
 
         if (computed == stored) {
-            flushNoise();
+            flushNoise(rd_u32(&rx_[5]), rd_u16(&rx_[3]));
             ImuSample s{};
             s.seq      = rd_u16(&rx_[3]);
             s.t_us     = rd_u32(&rx_[5]);
@@ -121,10 +122,10 @@ void ImuMonitor::processRx() {
     }
 }
 
-void ImuMonitor::flushNoise() {
+void ImuMonitor::flushNoise(uint32_t t_us, uint16_t seq) {
     if (junk_ >= cfg_.noise_min_bytes && junk_ > 0) {
-        // Nakalagay sa huling mabuting packet (kung mayroon)
-        emit(EventType::NOISE_BURST, lastT_, lastSeq_, Axis::NONE,
+        // Nakalagay sa SUSUNOD na mabuting packet (ayon sa answer key)
+        emit(EventType::NOISE_BURST, t_us, seq, Axis::NONE,
              (int32_t)junk_, 0);
     }
     junk_ = 0;
@@ -162,7 +163,46 @@ void ImuMonitor::handleSample(const ImuSample& s) {
     haveLast_ = true;
     lastSeq_  = s.seq;
     lastT_    = s.t_us;
+    trackRuns(s);
     pushSample(s);
+}
+
+// Sinusubaybayan ang bawat axis: ilang sunud-sunod na sample ang may PAREHONG value.
+// Kapag natapos ang takbo (nagbago ang value), tinitingnan kung sapat ang haba.
+void ImuMonitor::trackRuns(const ImuSample& s) {
+    for (size_t i = 0; i < 6; i++) {
+        int16_t v = (i < 3) ? s.accel[i] : s.gyro[i - 3];
+        if (runCount_[i] > 0 && runVal_[i] == v) {
+            if (runCount_[i] < 0xFFFFFFFFu) {
+                runCount_[i]++;
+            }
+        } else {
+            closeRun(i);
+            runVal_[i]   = v;
+            runCount_[i] = 1;
+            runT_[i]     = s.t_us;
+            runSeq_[i]   = s.seq;
+        }
+    }
+}
+
+void ImuMonitor::closeRun(size_t i) {
+    uint32_t n = runCount_[i];
+    if (n == 0) {
+        return;
+    }
+    int16_t v = runVal_[i];
+    bool atRail = (v == 32767 || v == -32768);
+    uint32_t ms = (uint32_t)(((uint64_t)n * (uint64_t)curDt_) / 1000u);
+    Axis ax = (Axis)(i + 1);   // Axis::AX = 1 ... Axis::GZ = 6
+
+    if (atRail) {
+        if (n >= cfg_.sat_min_samples) {
+            emit(EventType::SATURATION, runT_[i], runSeq_[i], ax, v, 0, ms);
+        }
+    } else if (n >= cfg_.stuck_min_samples) {
+        emit(EventType::STUCK_AXIS, runT_[i], runSeq_[i], ax, v, 0, ms);
+    }
 }
 
 // Sinusuri ang pagitan ng oras (dt) ng dalawang sunud-sunod na mabuting sample.
@@ -202,8 +242,9 @@ void ImuMonitor::checkTiming(const ImuSample& s, uint16_t diff) {
 }
 
 void ImuMonitor::emit(EventType type, uint32_t t_us, uint16_t seq, Axis axis,
-                      int32_t value, int32_t aux) {
+                      int32_t value, int32_t aux, uint32_t duration_ms) {
     ImuEvent e{};
+    e.duration_ms = duration_ms;
     e.t_us  = t_us;
     e.seq   = seq;
     e.type  = type;

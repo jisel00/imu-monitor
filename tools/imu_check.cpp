@@ -44,6 +44,11 @@ static void writeEvent(FILE* out, const ImuEvent& e) {
         case EventType::RATE_CHANGE:
             snprintf(detail, sizeof detail, "%d->%d Hz", (int)e.value, (int)e.aux);
             break;
+        case EventType::STUCK_AXIS:
+        case EventType::SATURATION:
+            snprintf(detail, sizeof detail, "value=%d duration_ms=%u",
+                     (int)e.value, (unsigned)e.duration_ms);
+            break;
         default:
             break;
     }

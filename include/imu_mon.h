@@ -35,6 +35,8 @@ struct ImuMonitorConfig {
     uint32_t dt_tol_pct      = 25;    // +/- % para ituring na "normal" ang dt
     uint32_t noise_min_bytes = 1;     // pinakamaliit na junk na ituturing na burst
     uint32_t max_stale_run   = 8;     // ilang sunud-sunod na duplicate bago mag-rebase
+    uint32_t stuck_min_samples = 200; // 0.5 s sa 400 Hz: parehong value sa isang axis
+    uint32_t sat_min_samples   = 5;   // sunud-sunod na sample sa dulo ng range
 };
 
 class ImuMonitor {
@@ -50,9 +52,11 @@ private:
     void dropFront(size_t n);
     void handleSample(const ImuSample& s);
     void checkTiming(const ImuSample& s, uint16_t diff);
-    void flushNoise();
+    void flushNoise(uint32_t t_us, uint16_t seq);
+    void trackRuns(const ImuSample& s);
+    void closeRun(size_t axis);
     void emit(EventType type, uint32_t t_us, uint16_t seq, Axis axis,
-              int32_t value, int32_t aux);
+              int32_t value, int32_t aux, uint32_t duration_ms = 0);
     void pushSample(const ImuSample& s);
     void pushEvent(const ImuEvent& e);
 
@@ -87,4 +91,10 @@ private:
     uint32_t  pendingPrevT_;
     uint16_t  pendingSeq_;
     uint32_t  pendingT_;
+
+    // sunud-sunod na parehong value bawat axis (ax, ay, az, gx, gy, gz)
+    int16_t   runVal_[6];
+    uint32_t  runCount_[6];
+    uint32_t  runT_[6];
+    uint16_t  runSeq_[6];
 };
